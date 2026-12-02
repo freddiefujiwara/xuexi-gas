@@ -162,6 +162,11 @@ function handleTts(text) {
 // ラッパーの URL はスクリプトプロパティ GROQ_API_URL から読む。
 // 未設定やAPI失敗時は ok:false を返し、フロント側は従来の自己判定にフォールバックする。
 
+// 判定に使う Groq モデル（中国語の判定に強い qwen を指定する）。
+// ラッパー（ai-gas）側の許可リストに含まれるモデルだけが有効で、
+// それ以外を指定してもラッパー側の既定にフォールバックする。
+const JUDGE_MODEL = 'qwen/qwen3.8-27b';
+
 function buildJudgePrompt(input) {
   return [
     'あなたは中国語教師です。学習者が疑問詞ドリルの質問に中国語で答えました。',
@@ -210,7 +215,7 @@ function parseJudgeResponse(text) {
 function judgeViaWrapper(input, wrapperUrl) {
   // The judge prompt is far beyond UrlFetchApp's URL length limit when
   // URL-encoded, so send it in the POST body (groq-gas doPost).
-  const payload = { p: buildJudgePrompt(input) };
+  const payload = { p: buildJudgePrompt(input), model: JUDGE_MODEL };
   // groq-gas requires the shared token from the GROQ_GAS_TOKEN script
   // property; send it when configured.
   const token = PropertiesService.getScriptProperties().getProperty('GROQ_GAS_TOKEN');
