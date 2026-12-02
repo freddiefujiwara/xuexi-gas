@@ -380,6 +380,20 @@ test('doPost は GROQ_GAS_TOKEN 設定時にトークンをラッパーへ送る
   assert.equal(sent.token, 'test-token');
 });
 
+test('doPost は判定リクエストに qwen モデルを指定して送る', () => {
+  const { app, state } = makeMocks();
+  state.fetchHandler = () => ({
+    code: 200,
+    text: JSON.stringify({
+      answer: '判定：{"verdict":"correct","comment":"良い"}',
+    }),
+  });
+  const payload = parseOutput(app.doPost({ postData: { contents: judgeBody() } }));
+  assert.deepEqual(payload, { ok: true, verdict: 'correct', comment: '良い' });
+  const sent = JSON.parse(state.fetchCalls[0].options.payload);
+  assert.equal(sent.model, 'qwen/qwen3.8-27b');
+});
+
 test('doPost はラッパーの HTTP 失敗を api_error にする', () => {
   const { app, state } = makeMocks();
   state.fetchHandler = () => ({ code: 500, text: 'error' });
