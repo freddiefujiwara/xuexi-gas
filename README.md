@@ -1,25 +1,25 @@
 # xuexi-gas
 
-中国語レッスン復習アプリ `/xuexi` のデータAPI（Google Apps Script）。
+This Google Apps Script project provides data for the Chinese lesson review app at `/xuexi`.
 
-- 正本データは Google Sheets「xuexi」（タブ：cards / drills / words）。
-- スプレッドシートIDはスクリプトプロパティ `SPREADSHEET_ID` で渡す（コードに直書きしない）。
-- `doGet` が3タブ分を JSON で返す。応答は CacheService で6時間キャッシュし、1時間ごとのトリガー（`preCacheXuexi`）が温め直す。
+- The main copy of the data lives in the Google Sheet named `xuexi`. It has three tabs: `cards`, `drills`, and `words`.
+- Set the sheet ID in the `SPREADSHEET_ID` script property. Do not put it in the source code.
+- `doGet` returns data from all three tabs as JSON. `CacheService` keeps the response for six hours. The `preCacheXuexi` trigger refreshes it once an hour.
 
-## 開発
+## Develop locally
 
-- `npm run build` : `src/main.js` から `dist/Code.gs` を生成
-- `npm test` : ビルド＋単体テスト
+- `npm run build`: Build `dist/Code.gs` from `src/main.js`.
+- `npm test`: Build the project and run the unit tests.
 
-## スクリプトプロパティの設定（初回のみ）
+## Set script properties once
 
-エディタで一時関数を実行して設定する：
+Run this temporary function in the Apps Script editor. Replace the example values with your own. The two Groq properties are required to check answers. If they are not set, answer checks do not run.
 
 ```js
 function setProps() {
-  PropertiesService.getScriptProperties().setProperty('SPREADSHEET_ID', '<シートID>');
-  // 判定（Groq ラッパー経由）に使う。未設定のときは判定がフェイルクローズする
-  PropertiesService.getScriptProperties().setProperty('GROQ_API_URL', '<groq-gas の /exec URL>');
-  PropertiesService.getScriptProperties().setProperty('GROQ_GAS_TOKEN', '<groq-gas の API_TOKEN>');
+  PropertiesService.getScriptProperties().setProperty('SPREADSHEET_ID', '<sheet ID>');
+  // Used to check answers through the Groq wrapper. Answer checks fail closed if not set.
+  PropertiesService.getScriptProperties().setProperty('GROQ_API_URL', '<groq-gas /exec URL>');
+  PropertiesService.getScriptProperties().setProperty('GROQ_GAS_TOKEN', '<groq-gas API_TOKEN>');
 }
 ```
