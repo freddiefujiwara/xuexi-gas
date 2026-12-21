@@ -16,17 +16,18 @@ const GLOBAL_NAMES = [
   'UrlFetchApp',
   'Utilities',
   'ScriptApp',
+  'LockService',
 ];
 
 function loadApp(mocks) {
   const factory = new Function(
     ...GLOBAL_NAMES,
-    `${code}\nreturn { doGet, doPost, readSection, readSheetAsObjects, buildPayload, sectionsBuiltAt, preCacheXuexi, setupCacheWarmer, handleTts, fetchTtsAudio, judgeViaWrapper, recordUrlFetch_, flushUrlFetchCount_, meteredFetch_, meteredFetchAll_, urlFetchStats_, urlFetchPacificDate_ };`
+    `${code}\nreturn { doGet, doPost, readSection, readSheetAsObjects, buildPayload, sectionsBuiltAt, preCacheXuexi, setupCacheWarmer, handleTts, fetchTtsAudio, judgeViaWrapper, recordUrlFetch_, flushUrlFetchCount_, flushUrlFetchCountAtExit_, meteredFetch_, meteredFetchAll_, urlFetchStats_, urlFetchPacificDate_ };`
   );
   return factory(...GLOBAL_NAMES.map((name) => mocks[name]));
 }
 
-function makeMocks() {
+function makeMocks(overrides = {}) {
   const state = {
     properties: {
       SPREADSHEET_ID: 'test-spreadsheet-id',
@@ -54,6 +55,14 @@ function makeMocks() {
     triggers: [],
     deletedTriggers: [],
     createdTriggers: [],
+    lock: {
+      tryResult: true,
+      tryCalls: [],
+      releaseCalls: 0,
+      getError: null,
+      tryError: null,
+      releaseError: null,
+    },
   };
 
   const mocks = {
@@ -150,6 +159,26 @@ function makeMocks() {
       },
     },
   };
+
+  mocks.LockService = {
+    getScriptLock: () => {
+      if (state.lock.getError) throw state.lock.getError;
+      return {
+        tryLock: (timeoutMs) => {
+          state.lock.tryCalls.push(timeoutMs);
+          if (state.lock.tryError) throw state.lock.tryError;
+          return state.lock.tryResult;
+        },
+        releaseLock: () => {
+          state.lock.releaseCalls += 1;
+          if (state.lock.releaseError) throw state.lock.releaseError;
+        },
+      };
+    },
+  };
+  if ('LockService' in overrides) {
+    mocks.LockService = overrides.LockService;
+  }
 
   return { state, mocks, app: loadApp(mocks) };
 }
@@ -473,22 +502,107 @@ test('pending が50件に達したら flush する', () => {
   assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '50']]);
 });
 
-test('最初の pending から10秒以上経過した次の計測で flush する', () => {
+test('10秒経過後の flush は pending が20件以上のときだけ（未満は保持）', () => {
   const { app, state } = makeMocks();
   const realNow = Date.now;
   let nowMs = realNow();
   Date.now = () => nowMs;
   try {
     app.recordUrlFetch_(1);
+    nowMs += 10000;
+    app.recordUrlFetch_(1);
+    // 10秒経過しても pending 2件では flush せず、捨てずに保持する
+    assert.equal(state.propertyWrites.length, 0);
+    app.recordUrlFetch_(17);
+    assert.equal(state.propertyWrites.length, 0);
+    app.recordUrlFetch_(1);
+    assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '20']]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('pending 20件でも10秒未満では flush しない', () => {
+  const { app, state } = makeMocks();
+  const realNow = Date.now;
+  let nowMs = realNow();
+  Date.now = () => nowMs;
+  try {
+    app.recordUrlFetch_(19);
     nowMs += 9999;
     app.recordUrlFetch_(1);
     assert.equal(state.propertyWrites.length, 0);
     nowMs += 1;
     app.recordUrlFetch_(1);
-    assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '3']]);
+    assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '21']]);
   } finally {
     Date.now = realNow;
   }
+});
+
+test('入口出口では20件未満を捨て（プロパティ読み書きなし）、20件を flush する', () => {
+  const { app, state } = makeMocks();
+  const key = `urlfetch_count_${pacificToday()}`;
+  app.recordUrlFetch_(19);
+  app.flushUrlFetchCountAtExit_();
+  assert.equal(state.propertyWrites.length, 0);
+  assert.equal(state.properties[key], undefined);
+  // 捨てた分は後段の flush でも復活しない
+  app.flushUrlFetchCount_();
+  assert.equal(state.propertyWrites.length, 0);
+  app.recordUrlFetch_(20);
+  app.flushUrlFetchCountAtExit_();
+  assert.deepEqual(state.propertyWrites, [[key, '20']]);
+});
+
+test('flush はスクリプトロック下で行い、取れなければ捨てる', () => {
+  const { app, state } = makeMocks();
+  const key = `urlfetch_count_${pacificToday()}`;
+  app.recordUrlFetch_(3);
+  app.flushUrlFetchCount_();
+  assert.deepEqual(state.lock.tryCalls, [1000]);
+  assert.equal(state.lock.releaseCalls, 1);
+  assert.equal(state.properties[key], '3');
+
+  state.lock.tryResult = false;
+  app.recordUrlFetch_(2);
+  app.flushUrlFetchCount_();
+  // ロックが取れない分は捨てる: 書き込みも解放もしない
+  assert.equal(state.properties[key], '3');
+  assert.equal(state.lock.releaseCalls, 1);
+  assert.equal(state.propertyWrites.length, 1);
+  app.flushUrlFetchCount_();
+  assert.equal(state.propertyWrites.length, 1);
+});
+
+test('LockService が無い・null でも flush できる', () => {
+  for (const lockService of [undefined, null]) {
+    const { app, state } = makeMocks({ LockService: lockService });
+    app.recordUrlFetch_(1);
+    app.flushUrlFetchCount_();
+    assert.equal(state.properties[`urlfetch_count_${pacificToday()}`], '1');
+  }
+});
+
+test('ロック取得・解放の失敗は握り潰し、二重計上しない', () => {
+  const { app, state } = makeMocks();
+  const key = `urlfetch_count_${pacificToday()}`;
+  state.lock.getError = new Error('lock down');
+  app.recordUrlFetch_(1);
+  app.flushUrlFetchCount_();
+  assert.equal(state.propertyWrites.length, 0);
+
+  state.lock.getError = null;
+  state.lock.tryError = new Error('tryLock down');
+  app.recordUrlFetch_(1);
+  app.flushUrlFetchCount_();
+  assert.equal(state.propertyWrites.length, 0);
+
+  state.lock.tryError = null;
+  state.lock.releaseError = new Error('release down');
+  app.recordUrlFetch_(1);
+  app.flushUrlFetchCount_();
+  assert.equal(state.properties[key], '1');
 });
 
 test('urlFetchStats_ は読み出し前に flush し、14日より古いキーを消す', () => {
@@ -550,12 +664,17 @@ test('urlfetch_stats は URLFETCH_STATS_TOKEN 一致時だけ読める（未設�
   );
 });
 
-test('doGet（TTS）と doPost（判定）の出口で pending が flush される', () => {
+test('doGet（TTS）と doPost（判定）の出口では20件未満を捨て、20件以上を flush する', () => {
   const { app, state } = makeMocks();
   const key = `urlfetch_count_${pacificToday()}`;
   state.fetchHandler = () => ({ code: 200, content: [1, 2, 3], text: '{"answer":"{\\"verdict\\":\\"correct\\",\\"comment\\":\\"良い\\"}"}' });
   parseOutput(app.doGet({ parameter: { text: '你好' } }));
-  assert.equal(state.properties[key], '1');
+  assert.equal(state.properties[key], undefined);
+  assert.equal(state.propertyWrites.length, 0);
   parseOutput(app.doPost({ postData: { contents: judgeBody() } }));
-  assert.equal(state.properties[key], '2');
+  assert.equal(state.properties[key], undefined);
+  assert.equal(state.propertyWrites.length, 0);
+  app.recordUrlFetch_(20);
+  parseOutput(app.doGet({ parameter: { action: 'urlfetch_stats' } }));
+  assert.equal(state.properties[key], '20');
 });
