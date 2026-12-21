@@ -21,7 +21,7 @@ const GLOBAL_NAMES = [
 function loadApp(mocks) {
   const factory = new Function(
     ...GLOBAL_NAMES,
-    `${code}\nreturn { doGet, doPost, readSection, readSheetAsObjects, buildPayload, sectionsBuiltAt, preCacheXuexi, setupCacheWarmer, handleTts, fetchTtsAudio, judgeViaWrapper };`
+    `${code}\nreturn { doGet, doPost, readSection, readSheetAsObjects, buildPayload, sectionsBuiltAt, preCacheXuexi, setupCacheWarmer, handleTts, fetchTtsAudio, judgeViaWrapper, recordUrlFetch_, flushUrlFetchCount_, meteredFetch_, meteredFetchAll_, urlFetchStats_, urlFetchPacificDate_ };`
   );
   return factory(...GLOBAL_NAMES.map((name) => mocks[name]));
 }
@@ -49,6 +49,7 @@ function makeMocks() {
     cache: new Map(),
     sheetReads: {},
     fetchCalls: [],
+    propertyWrites: [],
     fetchHandler: null,
     triggers: [],
     deletedTriggers: [],
@@ -59,6 +60,12 @@ function makeMocks() {
     PropertiesService: {
       getScriptProperties: () => ({
         getProperty: (key) => state.properties[key] ?? null,
+        setProperty: (key, value) => {
+          state.propertyWrites.push([key, String(value)]);
+          state.properties[key] = String(value);
+        },
+        getProperties: () => ({ ...state.properties }),
+        deleteProperty: (key) => { delete state.properties[key]; },
       }),
     },
     SpreadsheetApp: {
@@ -105,6 +112,11 @@ function makeMocks() {
           getContent: () => res.content ?? [],
         };
       },
+      fetchAll: (requests) => (requests || []).map(() => ({
+        getResponseCode: () => 200,
+        getContentText: () => '',
+        getContent: () => [],
+      })),
     },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'SHA_256' },
@@ -428,4 +440,122 @@ test('setupCacheWarmer は既存の preCacheXuexi トリガーだけを消して
   app.setupCacheWarmer();
   assert.deepEqual(state.deletedTriggers, [warmer]);
   assert.deepEqual(state.createdTriggers, [{ handler: 'preCacheXuexi', hours: 1 }]);
+});
+
+
+// --- UrlFetch 計測（pending をメモリに貯めて flush） ---
+
+function pacificToday() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const part = (type) => parts.find((x) => x.type === type).value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+test('計測は pending をメモリに貯め、flush で1回だけ書き込む', () => {
+  const { app, state } = makeMocks();
+  const key = `urlfetch_count_${pacificToday()}`;
+  app.recordUrlFetch_(1);
+  app.recordUrlFetch_(2);
+  assert.equal(state.propertyWrites.length, 0);
+  app.flushUrlFetchCount_();
+  assert.deepEqual(state.propertyWrites, [[key, '3']]);
+  app.flushUrlFetchCount_();
+  assert.equal(state.propertyWrites.length, 1);
+});
+
+test('pending が50件に達したら flush する', () => {
+  const { app, state } = makeMocks();
+  app.recordUrlFetch_(49);
+  assert.equal(state.propertyWrites.length, 0);
+  app.recordUrlFetch_(1);
+  assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '50']]);
+});
+
+test('最初の pending から10秒以上経過した次の計測で flush する', () => {
+  const { app, state } = makeMocks();
+  const realNow = Date.now;
+  let nowMs = realNow();
+  Date.now = () => nowMs;
+  try {
+    app.recordUrlFetch_(1);
+    nowMs += 9999;
+    app.recordUrlFetch_(1);
+    assert.equal(state.propertyWrites.length, 0);
+    nowMs += 1;
+    app.recordUrlFetch_(1);
+    assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '3']]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('urlFetchStats_ は読み出し前に flush し、14日より古いキーを消す', () => {
+  const { app, state } = makeMocks();
+  const today = pacificToday();
+  const old = new Date(`${today}T00:00:00Z`);
+  old.setUTCDate(old.getUTCDate() - 20);
+  const oldKey = `urlfetch_count_${old.toISOString().slice(0, 10)}`;
+  state.properties[oldKey] = '7';
+  state.properties[`urlfetch_count_${today}`] = '5';
+  app.recordUrlFetch_(2);
+  assert.deepEqual(app.urlFetchStats_(), { [today]: 7 });
+  assert.equal(state.properties[oldKey], undefined);
+});
+
+test('meteredFetchAll はリクエスト数分を数える', () => {
+  const { app, state } = makeMocks();
+  assert.equal(app.meteredFetchAll_([{ url: 'a' }, { url: 'b' }]).length, 2);
+  app.meteredFetchAll_([]);
+  app.meteredFetchAll_(null);
+  assert.equal(state.propertyWrites.length, 0);
+  app.flushUrlFetchCount_();
+  assert.deepEqual(state.propertyWrites, [[`urlfetch_count_${pacificToday()}`, '2']]);
+});
+
+test('urlfetch_stats は URLFETCH_STATS_TOKEN 一致時だけ読める（未設定は fail closed）', () => {
+  const { app, state } = makeMocks();
+  const today = pacificToday();
+  state.properties[`urlfetch_count_${today}`] = '9';
+  // 未設定: どんな token でも読めない
+  assert.deepEqual(
+    parseOutput(app.doGet({ parameter: { action: 'urlfetch_stats', token: 'anything' } })),
+    { ok: false, error: 'unauthorized' }
+  );
+  state.properties.URLFETCH_STATS_TOKEN = 'stats-token';
+  assert.deepEqual(
+    parseOutput(app.doGet({ parameter: { action: 'urlfetch_stats' } })),
+    { ok: false, error: 'unauthorized' }
+  );
+  assert.deepEqual(
+    parseOutput(app.doGet({ parameter: { action: 'urlfetch_stats', token: 'wrong' } })),
+    { ok: false, error: 'unauthorized' }
+  );
+  assert.deepEqual(
+    parseOutput(app.doGet({ parameter: { action: 'urlfetch_stats', token: 'stats-token' } })),
+    { ok: true, counts: { [today]: 9 } }
+  );
+  assert.deepEqual(
+    parseOutput(app.doPost({
+      postData: { contents: JSON.stringify({ action: 'urlfetch_stats' }) },
+    })),
+    { ok: false, error: 'unauthorized' }
+  );
+  assert.deepEqual(
+    parseOutput(app.doPost({
+      postData: { contents: JSON.stringify({ action: 'urlfetch_stats', token: 'stats-token' }) },
+    })),
+    { ok: true, counts: { [today]: 9 } }
+  );
+});
+
+test('doGet（TTS）と doPost（判定）の出口で pending が flush される', () => {
+  const { app, state } = makeMocks();
+  const key = `urlfetch_count_${pacificToday()}`;
+  state.fetchHandler = () => ({ code: 200, content: [1, 2, 3], text: '{"answer":"{\\"verdict\\":\\"correct\\",\\"comment\\":\\"良い\\"}"}' });
+  parseOutput(app.doGet({ parameter: { text: '你好' } }));
+  assert.equal(state.properties[key], '1');
+  parseOutput(app.doPost({ postData: { contents: judgeBody() } }));
+  assert.equal(state.properties[key], '2');
 });
